@@ -127,7 +127,8 @@ input{flex:1;font:16px Inter,sans-serif;padding:0 14px;height:46px;border-radius
  <button class="btn" id="newLoc2">New location</button>
 </div></div>
 
-<div id="loading"><div><div class="big">Summoning the city</div><div class="spin"></div><div class="fine" id="loadMsg">Fetching buildings…</div></div></div>
+<div id="loading"><div><div class="big">Summoning the city</div><div class="spin"></div><div class="fine" id="loadMsg">Fetching buildings…</div>
+ <div id="loadFail" style="display:none;flex-direction:column;gap:10px;margin-top:14px"><button class="go" id="retry">Try again</button><button class="btn" id="useGen">Play a generated city</button><button class="btn" id="backPick">Pick another place</button><div class="fine" id="loadErr" style="word-break:break-word"></div></div></div></div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
@@ -174,17 +175,24 @@ $('gen').onclick=()=>loadCity(null);
 
 /* ================= CITY DATA ================= */
 async function fetchOSM(lat,lon,r){
-  const q=`[out:json][timeout:25];(way["building"](around:${r},${lat},${lon});way["highway"~"^(motorway|trunk|primary|secondary|tertiary|residential|unclassified|living_street|pedestrian|service)$"](around:${r+120},${lat},${lon}););out geom;`;
-  const eps=['https://overpass-api.de/api/interpreter','https://overpass.kumi.systems/api/interpreter'];
+  const q=`[out:json][timeout:25][maxsize:64000000];(way["building"](around:${r},${lat},${lon});way["highway"~"^(motorway|trunk|primary|secondary|tertiary|residential|unclassified|living_street|pedestrian)$"](around:${r+120},${lat},${lon}););out geom;`;
+  // Several public servers; start them a few seconds apart and use whichever answers first.
+  const eps=['https://overpass.private.coffee/api/interpreter','https://overpass-api.de/api/interpreter','https://maps.mail.ru/osm/tools/overpass/api/interpreter','https://overpass.osm.jp/api/interpreter'];
+  const ctrls=eps.map(()=>new AbortController());const errs=[];
+  const one=(ep,i)=>new Promise((res,rej)=>setTimeout(async()=>{
+    if(ctrls[i].signal.aborted)return rej('skipped');
+    if(i>0)$('loadMsg').textContent='Map servers are busy, asking server '+(i+1)+' of '+eps.length+'…';
+    const t=setTimeout(()=>ctrls[i].abort(),30000);
+    try{const r=await fetch(ep,{method:'POST',body:'data='+encodeURIComponent(q),headers:{'Content-Type':'application/x-www-form-urlencoded'},signal:ctrls[i].signal});
+      if(!r.ok)throw new Error('HTTP '+r.status);
+      const j=await r.json();if(!j||!Array.isArray(j.elements)||(j.remark&&!j.elements.length))throw new Error('server busy');
+      clearTimeout(t);res(j);
+    }catch(e){clearTimeout(t);errs.push(ep.split('/')[2]+': '+(e&&e.message||e));rej(e);}
+  },i*5000));
   let js=null;
-  for(const ep of eps){
-    try{const ac=new AbortController();const t=setTimeout(()=>ac.abort(),28000);
-      const res=await fetch(ep,{method:'POST',body:'data='+encodeURIComponent(q),headers:{'Content-Type':'application/x-www-form-urlencoded'},signal:ac.signal});
-      clearTimeout(t);if(res.ok){js=await res.json();break;}
-    }catch(e){}
-    $('loadMsg').textContent='Trying another map server…';
-  }
-  if(!js)throw new Error('overpass');
+  try{js=await Promise.any(eps.map(one));}catch(e){js=null;}
+  ctrls.forEach(c=>c.abort());
+  if(!js){const er=new Error('overpass');er.details=errs.join(' · ');throw er;}
   const kx=111320*Math.cos(lat*PI/180),kz=110540;
   const B=[],Rd=[];
   const RW={motorway:22,trunk:20,primary:16,secondary:14,tertiary:12,residential:9,unclassified:9,living_street:7,pedestrian:6,service:5};
@@ -222,11 +230,19 @@ function genCity(r){
 }
 let city=null;
 async function loadCity(s){
-  $('loading').style.display='grid';$('loadMsg').textContent='Fetching buildings…';
+  $('loading').style.display='grid';$('loadFail').style.display='none';$('loading').querySelector('.spin').style.display='block';
+  $('loadMsg').textContent='Fetching buildings…';
   let data=null,note='';
   if(s){
-    try{data=await fetchOSM(s.lat,s.lon,RADIUS);}catch(e){data=null;}
-    if(!data||data.buildings.length<8){note=data?'Few buildings here, so this is a generated city. Try a denser spot.':'Real map data could not load here, so this is a generated city. Open the game from a website to use real places.';data=null;}
+    try{data=await fetchOSM(s.lat,s.lon,RADIUS);}
+    catch(e){
+      $('loading').querySelector('.spin').style.display='none';
+      $('loadMsg').textContent='The free map servers are overloaded right now and could not send the buildings. Waiting a minute and trying again usually works.';
+      $('loadErr').textContent=e.details?'Details: '+e.details:'';
+      $('loadFail').style.display='flex';
+      return;
+    }
+    if(data.buildings.length<8){note='Hardly any buildings were found here, so this is a generated city. Try a busier spot.';data=null;}
   }
   if(!data)data=genCity(RADIUS);
   city=data;
@@ -236,6 +252,9 @@ async function loadCity(s){
   $('loading').style.display='none';
   toast(note||'Tap the ground to walk. Tap buildings and tanks to smash them. Drag to look around.',note?6:5);
 }
+$('retry').onclick=()=>loadCity(sel);
+$('useGen').onclick=()=>loadCity(null);
+$('backPick').onclick=()=>{$('loading').style.display='none';};
 
 /* ================= THREE SETUP ================= */
 if(!window.THREE){$('go').disabled=true;$('gen').disabled=true;$('selName').textContent='The 3D engine could not load. Check your connection and reload.';}
