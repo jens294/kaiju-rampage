@@ -176,10 +176,33 @@ $('gen').onclick=()=>loadCity(null);
 /* ================= CITY DATA ================= */
 const geoK=lat=>({kx:111320*Math.cos(lat*PI/180),kz:110540});
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+function bSrc(pts,tg,holes){
+  const part=!tg.building&&!!tg['building:part'];
+  let h=parseFloat(tg.height)||(parseFloat(tg['building:levels'])*3.3)||0;
+  const minH=parseFloat(tg.min_height)||(parseFloat(tg['building:min_level'])*3.3)||0;
+  if(!h&&!part){const t=tg.building;h=t==='house'||t==='detached'||t==='garage'||t==='shed'?6+rnd()*3:t==='apartments'?14+rnd()*10:t==='commercial'||t==='office'?16+rnd()*20:t==='church'||t==='cathedral'?18+rnd()*8:9+rnd()*12;}
+  return {pts,holes:holes.filter(r=>r.length>=3),h:h?clamp(h,3,640):0,minH,tags:tg,part};
+}
+// Join the ways of a multipolygon into closed rings
+function assembleRings(ways){
+  const near=(a,b)=>Math.abs(a[0]-b[0])<.05&&Math.abs(a[1]-b[1])<.05;
+  const pool=ways.filter(w=>w.length>1).map(w=>w.slice()),rings=[];
+  while(pool.length){
+    let r=pool.shift();
+    for(let guard=0;guard<2000;guard++){
+      if(near(r[0],r[r.length-1])){r.pop();break;}
+      const end=r[r.length-1],i=pool.findIndex(w=>near(w[0],end)||near(w[w.length-1],end));
+      if(i<0)break;
+      let w=pool.splice(i,1)[0];if(!near(w[0],end))w=w.reverse();r=r.concat(w.slice(1));
+    }
+    if(r.length>=3)rings.push(r);
+  }
+  return rings;
+}
 // Detailed buildings, building parts (towers, spires) and trees from Overpass. Several public servers, started a few seconds apart.
 async function fetchOverpass(lat,lon,r){
   const A=`(around:${r},${lat},${lon})`;
-  const q=`[out:json][timeout:25][maxsize:96000000];(way["building"]${A};way["building:part"]${A};node["natural"="tree"]${A};way["natural"="tree_row"]${A};);out geom;`;
+  const q=`[out:json][timeout:25][maxsize:96000000];(way["building"]${A};way["building:part"]${A};relation["building"]${A};relation["building:part"]${A};node["natural"="tree"]${A};way["natural"="tree_row"]${A};);out geom;`;
   const eps=['https://overpass.private.coffee/api/interpreter','https://overpass-api.de/api/interpreter','https://maps.mail.ru/osm/tools/overpass/api/interpreter','https://overpass.osm.jp/api/interpreter'];
   const ctrls=eps.map(()=>new AbortController());const errs=[];
   const one=(ep,i)=>new Promise((res,rej)=>setTimeout(async()=>{
@@ -200,16 +223,19 @@ async function fetchOverpass(lat,lon,r){
   for(const el of js.elements){
     const tg=el.tags||{};
     if(el.type==='node'){if(tg.natural==='tree')T.push({x:(el.lon-lon)*kx,z:-(el.lat-lat)*kz,needle:tg.leaf_type==='needleleaved',h:parseFloat(tg.height)||0});continue;}
+    if(el.type==='relation'){
+      if(!el.members)continue;
+      const outer=assembleRings(el.members.filter(m=>m.type==='way'&&m.role!=='inner'&&m.geometry).map(m=>m.geometry.filter(Boolean).map(L)));
+      const inner=assembleRings(el.members.filter(m=>m.type==='way'&&m.role==='inner'&&m.geometry).map(m=>m.geometry.filter(Boolean).map(L)));
+      for(const o of outer)B.push(bSrc(o,tg,inner.filter(h=>inPoly(h[0][0],h[0][1],o))));
+      continue;
+    }
     if(el.type!=='way'||!el.geometry)continue;
     const pts=el.geometry.filter(Boolean).map(L);
     if(tg.natural==='tree_row'){for(let i=0;i<pts.length-1;i++){const [ax,az]=pts[i],[bx,bz]=pts[i+1],l=Math.hypot(bx-ax,bz-az);for(let s=0;s<l;s+=9)T.push({x:ax+(bx-ax)*s/l,z:az+(bz-az)*s/l,needle:false,h:0});}continue;}
     if(pts.length>1){const a=pts[0],b=pts[pts.length-1];if(Math.abs(a[0]-b[0])<.01&&Math.abs(a[1]-b[1])<.01)pts.pop();}
     if(pts.length<3)continue;
-    const part=!tg.building&&!!tg['building:part'];
-    let h=parseFloat(tg.height)||(parseFloat(tg['building:levels'])*3.3)||0;
-    const minH=parseFloat(tg.min_height)||(parseFloat(tg['building:min_level'])*3.3)||0;
-    if(!h&&!part){const t=tg.building;h=t==='house'||t==='detached'||t==='garage'||t==='shed'?6+rnd()*3:t==='apartments'?14+rnd()*10:t==='commercial'||t==='office'?16+rnd()*20:t==='church'||t==='cathedral'?18+rnd()*8:9+rnd()*12;}
-    B.push({pts,h:h?clamp(h,3,640):0,minH,tags:tg,part});
+    B.push(bSrc(pts,tg,[]));
   }
   T.sort((a,b)=>(a.x*a.x+a.z*a.z)-(b.x*b.x+b.z*b.z));
   return {buildings:B,trees:T.slice(0,1500)};
@@ -322,6 +348,13 @@ function genCity(r){
   return {buildings:B,roads:Rd,water:W,green:Gr,waterways:[],streets:[],pois:[],trees:[],r};
 }
 let city=null;
+function missingFromTiles(ob,tb){
+  const g=new Map(),C=40,k=(i,j)=>i+','+j;
+  for(const s of ob){let x0=1e9,x1=-1e9,z0=1e9,z1=-1e9;for(const p of s.pts){x0=Math.min(x0,p[0]);x1=Math.max(x1,p[0]);z0=Math.min(z0,p[1]);z1=Math.max(z1,p[1]);}
+    for(let i=Math.floor(x0/C);i<=Math.floor(x1/C);i++)for(let j=Math.floor(z0/C);j<=Math.floor(z1/C);j++){const kk=k(i,j);if(!g.has(kk))g.set(kk,[]);g.get(kk).push(s);}}
+  return tb.filter(t=>{if(t.minH>0)return false;let cx=0,cz=0;for(const p of t.pts){cx+=p[0];cz+=p[1];}cx/=t.pts.length;cz/=t.pts.length;
+    return !(g.get(k(Math.floor(cx/C),Math.floor(cz/C)))||[]).some(s=>inPoly(cx,cz,s.pts));});
+}
 async function loadCity(s){
   $('loading').style.display='grid';$('loadFail').style.display='none';$('loading').querySelector('.spin').style.display='block';
   $('loadMsg').textContent='Fetching the map…';
@@ -337,7 +370,8 @@ async function loadCity(s){
       $('loadFail').style.display='flex';
       return;
     }
-    const okO=O&&O.buildings.length>=8,B=okO?O.buildings:T?T.buildings:O.buildings;
+    const okO=O&&O.buildings.length>=8;let B=okO?O.buildings:T?T.buildings:O.buildings;
+    if(okO&&T)B=B.concat(missingFromTiles(O.buildings,T.buildings));
     if(!okO&&T)note='The detailed building server was busy, so roofs and colours are simpler this time.';
     data={buildings:B,roads:T?T.roads:[],water:T?T.water:[],green:T?T.green:[],waterways:T?T.waterways:[],streets:T?T.streets:[],pois:T?T.pois:[],trees:O?O.trees:[],r:RADIUS,lat:s.lat,lon:s.lon};
     if(B.length<8){note='Hardly any buildings were found here, so this is a generated city. Try a busier spot.';data=null;}
@@ -469,6 +503,7 @@ function partArrays(pp,tags,st,wallDef,P,U,C){
   const roof=parseCol(tags['roof:colour'])||(shape==='flat'?tmpC.setHSL(0,0,.36+rnd()*.12).clone():shape==='dome'||shape==='onion'?new THREE.Color('#6b9c86'):church?new THREE.Color(rnd()<.5?'#6b9c86':'#4b5157'):new THREE.Color(['#8f4a35','#4b5157','#7a3e33','#5d5f62'][Math.floor(rnd()*4)]));
   const depth=Math.max(.5,pp.h-pp.minH);
   const shapeV=new THREE.Shape(pp.pts.map(p=>new THREE.Vector2(p[0],-p[1])));
+  for(const hr of pp.holes||[])shapeV.holes.push(new THREE.Path(hr.map(p=>new THREE.Vector2(p[0],-p[1]))));
   const ex=new THREE.ExtrudeGeometry(shapeV,{depth,bevelEnabled:false});ex.rotateX(-PI/2);ex.translate(0,pp.minH,0);
   const pos=ex.attributes.position.array,uv=ex.attributes.uv.array,caps=ex.groups.length?ex.groups[0].count:0;
   const u0=.003*TN*S.cw,v0=.003*TN*S.ch,shade=.94+rnd()*.12;
@@ -482,7 +517,7 @@ function partArrays(pp,tags,st,wallDef,P,U,C){
   ex.dispose();
   const extra=[];
   if(shape!=='flat')extra.push(...roofTris(pp,shape,rh));
-  else if(!pp.isPart&&pp.h>14&&pp.area>260&&inPoly(pp.cx,pp.cz,pp.pts)&&rnd()<.7){
+  else if(!pp.isPart&&pp.h>14&&pp.area>260&&inPoly(pp.cx,pp.cz,pp.pts)&&!(pp.holes||[]).some(hr=>inPoly(pp.cx,pp.cz,hr))&&rnd()<.7){
     const s=Math.min(9,span*.22);extra.push(...boxTris(pp.cx+(rnd()-.5)*s,pp.h,pp.cz+(rnd()-.5)*s,s,2+rnd()*2.5,s*(.6+rnd()*.6)));
     if(rnd()<.5)extra.push(...boxTris(pp.cx+s*.9,pp.h,pp.cz-s*.6,2.4,1.6,2.4));
   }
@@ -491,7 +526,7 @@ function partArrays(pp,tags,st,wallDef,P,U,C){
   return pp.h+(shape==='flat'?0:rh);
 }
 const ppOf=(s,isPart)=>{let cx=0,cz=0,area=0;const p=s.pts;for(let i=0,j=p.length-1;i<p.length;j=i++){cx+=p[i][0];cz+=p[i][1];area+=p[j][0]*p[i][1]-p[i][0]*p[j][1];}
-  return {pts:p,h:s.h,minH:s.minH||0,area:Math.abs(area/2),cx:cx/p.length,cz:cz/p.length,isPart};};
+  return {pts:p,holes:s.holes,h:s.h,minH:s.minH||0,area:Math.abs(area/2),cx:cx/p.length,cz:cz/p.length,isPart};};
 // A smashable building: its outline plus any parts (towers, spires) merged into one mesh
 function makeBuildingMesh(b,src){
   const tags=src.tags||{},st=styleOf(tags.building?tags:(src.parts[0]&&src.parts[0].tags)||tags,b.h,b.area);b.style=st;
@@ -731,7 +766,6 @@ function buildWorld(){
     cx/=pts.length;cz/=pts.length;area=Math.abs(area/2);
     if(area<4)continue;
     const b={pts,h:src.h,minX,maxX,minZ,maxZ,cx,cz,area,tags:src.tags||{}};
-    if(distB(0,0,b)<24)continue; // landing zone
     let mesh;try{mesh=makeBuildingMesh(b,src);}catch(e){continue;}
     mesh.userData.b=b;b.mesh=mesh;b.alive=true;b.collapsing=false;b.ct=0;b.own=false;
     b.hp=1+Math.floor(b.h/28);
@@ -911,9 +945,15 @@ function startGame(){
   for(const e of enemies)enemyGroup.remove(e.mesh);for(const p of projs)scene.remove(p.m);
   enemies=[];projs=[];spawnQ=[];
   Object.assign(G,{wy:0,x:0,z:0,heading:0,hp:1000,rage:40,target:null,moving:false,swipeT:-1,swipeCd:0,breath:0,breathTarget:null,lastHit:-9});
+  const sp=findSpawn();G.x=sp[0];G.z=sp[1];
   K.hips.rotation.z=0;K.hips.position.y=22;score=0;wave=0;waveClock=0;waveGap=4;destroyed=0;kills=0;over=false;paused=false;running=true;camYaw=0;
   $('boss').style.display='none';
   for(const d of D)d.life=0;
+}
+function findSpawn(){
+  const free=(x,z)=>!isWater(x,z)&&![...query(x,z,14)].some(b=>distB(x,z,b)<9);
+  for(let r=0;r<=150;r+=5)for(let a=0;a<16;a++){const x=Math.sin(a/16*2*PI)*r,z=Math.cos(a/16*2*PI)*r;if(free(x,z))return [x,z];if(r===0)break;}
+  return [0,0];
 }
 function nextWave(){
   wave++;waveClock=0;waveGap=-1;
