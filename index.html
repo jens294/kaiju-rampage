@@ -990,6 +990,7 @@ async function fetchElev(lat,lon,ext){ext=EXT;
 }
 // height grid in world metres (y=0 at the lowest point); flat when there is no data
 let TG=null,terrainRejected=false;
+const ELEV_BOOST=2.5; // real heights are exaggerated so hills read at kaiju scale
 function hAt(x,z){
   if(!TG)return 0;
   const gx=(x+TG.ext)/TCELL,gz=(z+TG.ext)/TCELL,N=TG.N;
@@ -1009,7 +1010,7 @@ function setupTerrain(){
   let mn=1e9,mx=-1e9;for(const v of h){mn=Math.min(mn,v);mx=Math.max(mx,v);}
   let rough=0;for(let j=0;j<N;j++)for(let i=1;i<N;i++)rough+=Math.abs(h[j*N+i]-h[j*N+i-1]);rough/=N*(N-1);
   if(!isFinite(mn)||mx-mn>900||rough>6){console.warn('elevation rejected',mn,mx,rough);terrainRejected=true;return;}
-  for(let k=0;k<h.length;k++)h[k]-=mn;
+  for(let k=0;k<h.length;k++)h[k]=(h[k]-mn)*ELEV_BOOST;
   TG={ext:E.ext,N,h};
 }
 // after the water grid exists: give each water body one flat level and sink the ground under it
