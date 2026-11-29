@@ -95,7 +95,7 @@ input{flex:1;font:16px Inter,sans-serif;padding:0 14px;height:46px;border-radius
   <div class="sel">Landing at: <b id="selName">Stockholm, Gamla stan</b></div>
   <button class="go" id="go">Stomp here</button>
   <div class="row"><button class="btn" id="locate">Use my location</button><button class="btn" id="gen">Generated city</button></div>
-  <p class="fine">Map data © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>. Water, parks and roads from <a href="https://openfreemap.org">OpenFreeMap</a> © OpenMapTiles. Detailed buildings from the Overpass API. Elevation: Terrain Tiles on AWS (Mapzen/Joerd).</p>
+  <p class="fine">Map data © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>. Water, parks and roads from <a href="https://openfreemap.org">OpenFreeMap</a> © OpenMapTiles. Detailed buildings from the Overpass API. Elevation: <a href="https://mapterhorn.com/attribution">Mapterhorn</a> (Sweden: Lantmäteriet), fallback Terrain Tiles on AWS.</p>
  </div>
 </section>
 
@@ -366,7 +366,7 @@ async function loadCity(s){
   if(s){
     const st={map:'…',heights:'…',buildings:'…'},show=()=>$('loadMsg').textContent=`Map ${st.map} · Heights ${st.heights} · Detailed buildings ${st.buildings}`;show();
     const track=(k,pr)=>pr.then(v=>{st[k]='✓';show();return v;},e=>{st[k]='✗';show();throw e;});
-    const pT=track('map',fetchTiles(s.lat,s.lon,RADIUS)),pE=track('heights',fetchElev(s.lat,s.lon,RADIUS+260)),pO=track('buildings',fetchOverpass(s.lat,s.lon,RADIUS));
+    const pT=track('map',fetchTiles(s.lat,s.lon,RADIUS)),pE=track('heights',fetchElev(s.lat,s.lon)),pO=track('buildings',fetchOverpass(s.lat,s.lon,RADIUS));
     const [tr,er]=await Promise.allSettled([pT,pE]);
     // the detailed-building server is often slow: once the map is in, give it at most 12 more seconds
     const [orr]=await Promise.allSettled([tr.status==='fulfilled'?Promise.race([pO,sleep(12000).then(()=>{throw new Error('slow');})]):pO]);
@@ -955,42 +955,60 @@ async function decodePNG(buf){
   return {W,H,bpp,px:out};
 }
 // Real elevation from AWS Terrain Tiles (Terrarium PNG, metres = R*256 + G + B/256 - 32768)
-const TCELL=6;
-async function fetchElev(lat,lon,ext){ext=EXT;
-  const z=15,n=2**z,{kx,kz}=geoK(lat);
+const TCELL=5;
+// Elevation sources, best first. Mapterhorn merges national LiDAR models (Sweden: Lantmäteriet, 1 m).
+// AWS Terrain Tiles are the fallback; their real detail stops around zoom 13, so that is what we ask for.
+const ELEV_SRC=[
+  {name:'Mapterhorn',z:15,url:(z,x,y)=>`https://tiles.mapterhorn.com/${z}/${x}/${y}.webp`},
+  {name:'AWS Terrain Tiles',z:13,url:(z,x,y)=>`https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`}
+];
+async function decodeTerrarium(buf){
+  let px,bpp,W;
+  const u=new Uint8Array(buf);
+  if(u[0]===0x89&&u[1]===0x50){try{const d=await decodePNG(buf);px=d.px;bpp=d.bpp;W=d.W;}catch(e){}}
+  if(!px){ // WebP (or PNG fallback): browser decode without colour management
+    const bmp=await createImageBitmap(new Blob([buf]),{colorSpaceConversion:'none',premultiplyAlpha:'none'});
+    const c=document.createElement('canvas');c.width=bmp.width;c.height=bmp.height;const g=c.getContext('2d',{willReadFrequently:true});g.drawImage(bmp,0,0);
+    px=g.getImageData(0,0,c.width,c.height).data;bpp=4;W=c.width;}
+  const h=new Float32Array(W*W);
+  for(let i=0;i<W*W;i++)h[i]=px[i*bpp]*256+px[i*bpp+1]+px[i*bpp+2]/256-32768;
+  return {h,W};
+}
+async function fetchElevFrom(src,lat,lon){
+  const ext=EXT,z=src.z,n=2**z,{kx,kz}=geoK(lat);
   const lon2x=lo=>(lo+180)/360*n,lat2y=la=>(1-Math.log(Math.tan(la*PI/180)+1/Math.cos(la*PI/180))/PI)/2*n;
   const dLat=ext/kz,dLon=ext/kx;
   const x0=Math.floor(lon2x(lon-dLon)),x1=Math.floor(lon2x(lon+dLon)),y0=Math.floor(lat2y(lat+dLat)),y1=Math.floor(lat2y(lat-dLat));
-  const tiles=new Map(),jobs=[];
+  const tiles=new Map(),jobs=[];let W=0;
   for(let tx=x0;tx<=x1;tx++)for(let ty=y0;ty<=y1;ty++)jobs.push((async()=>{
-    const r=await fetch(`https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${tx}/${ty}.png`);
-    if(!r.ok)throw new Error('elevation HTTP '+r.status);
-    const buf=await r.arrayBuffer();let px,bpp,W;
-    try{const d=await decodePNG(buf);px=d.px;bpp=d.bpp;W=d.W;}
-    catch(e){ // fallback: let the browser decode, asking it not to colour-manage
-      const bmp=await createImageBitmap(new Blob([buf]),{colorSpaceConversion:'none',premultiplyAlpha:'none'});
-      const c=document.createElement('canvas');c.width=bmp.width;c.height=bmp.height;const g=c.getContext('2d');g.drawImage(bmp,0,0);
-      px=g.getImageData(0,0,c.width,c.height).data;bpp=4;W=c.width;}
-    const h=new Float32Array(W*W);
-    for(let i=0;i<W*W;i++)h[i]=px[i*bpp]*256+px[i*bpp+1]+px[i*bpp+2]/256-32768;
-    tiles.set(tx+','+ty,{h,W});
+    const r=await fetch(src.url(z,tx,ty));
+    if(!r.ok)throw new Error(src.name+' HTTP '+r.status);
+    const t=await decodeTerrarium(await r.arrayBuffer());W=t.W;tiles.set(tx+','+ty,t);
   })());
   await Promise.all(jobs);
+  // sample in the tiles' own pixel size (256 or 512)
+  const pix=(gx,gy)=>{const tx=Math.floor(gx/W),ty=Math.floor(gy/W),t=tiles.get(tx+','+ty);if(!t)return NaN;return t.h[(gy-ty*W)*W+(gx-tx*W)];};
   const N=Math.ceil(2*ext/TCELL)+1,data=new Float32Array(N*N);
-  const pix=(gx,gy)=>{const tx=Math.floor(gx/256),ty=Math.floor(gy/256),t=tiles.get(tx+','+ty);if(!t)return NaN;
-    const W=t.W,s=W/256,px=clamp(Math.floor((gx-tx*256)*s),0,W-1),py=clamp(Math.floor((gy-ty*256)*s),0,W-1);return t.h[py*W+px];};
   for(let j=0;j<N;j++)for(let i=0;i<N;i++){
     const x=-ext+i*TCELL,zz=-ext+j*TCELL,lo=lon+x/kx,la=lat-zz/kz;
-    const gx=lon2x(lo)*256-.5,gy=lat2y(la)*256-.5,fx=Math.floor(gx),fy=Math.floor(gy),ax=gx-fx,ay=gy-fy;
+    const gx=lon2x(lo)*W-.5,gy=lat2y(la)*W-.5,fx=Math.floor(gx),fy=Math.floor(gy),ax=gx-fx,ay=gy-fy;
     const a=pix(fx,fy),b=pix(fx+1,fy),c=pix(fx,fy+1),d=pix(fx+1,fy+1);
-    let v=(a*(1-ax)+b*ax)*(1-ay)+(c*(1-ax)+d*ax)*ay;if(!isFinite(v))v=isFinite(a)?a:0;
+    let v=(a*(1-ax)+b*ax)*(1-ay)+(c*(1-ax)+d*ax)*ay;if(!isFinite(v))v=[a,b,c,d].find(isFinite)??0;
     data[j*N+i]=v;
   }
-  return {ext,N,data};
+  return {ext,N,data,src:src.name};
+}
+function elevLooksOk(E){let mn=1e9,mx=-1e9,rough=0;const N=E.N,d=E.data;for(const v of d){mn=Math.min(mn,v);mx=Math.max(mx,v);}
+  for(let j=0;j<N;j++)for(let i=1;i<N;i++)rough+=Math.abs(d[j*N+i]-d[j*N+i-1]);rough/=N*(N-1);
+  return isFinite(mn)&&mx-mn<900&&mx<9000&&mn>-500&&rough<8;}
+async function fetchElev(lat,lon){
+  let last;
+  for(const src of ELEV_SRC){try{const E=await fetchElevFrom(src,lat,lon);if(elevLooksOk(E))return E;last=new Error(src.name+' data looked broken');}catch(e){last=e;console.warn('elevation',src.name,e);}}
+  throw last||new Error('no elevation');
 }
 // height grid in world metres (y=0 at the lowest point); flat when there is no data
 let TG=null,terrainRejected=false;
-const ELEV_BOOST=2.5; // real heights are exaggerated so hills read at kaiju scale
+const ELEV_BOOST=1; // real heights (the old flat look came from coarse data, not from scale)
 function hAt(x,z){
   if(!TG)return 0;
   const gx=(x+TG.ext)/TCELL,gz=(z+TG.ext)/TCELL,N=TG.N;
@@ -1003,13 +1021,9 @@ function setupTerrain(){
   const N=E.N;let h=Float32Array.from(E.data);
   // median filter removes single-sample spikes
   {const o=new Float32Array(N*N),w=[];for(let j=0;j<N;j++)for(let i=0;i<N;i++){w.length=0;for(let dj=-1;dj<=1;dj++)for(let di=-1;di<=1;di++){const a=clamp(i+di,0,N-1),b=clamp(j+dj,0,N-1);w.push(h[b*N+a]);}w.sort((x,y)=>x-y);o[j*N+i]=w[4];}h=o;}
-  // light blur to hide sensor noise
-  for(let pass=0;pass<2;pass++){const o=new Float32Array(N*N);
-    for(let j=0;j<N;j++)for(let i=0;i<N;i++){let s=0,c=0;for(let dj=-1;dj<=1;dj++)for(let di=-1;di<=1;di++){const a=i+di,b=j+dj;if(a<0||b<0||a>=N||b>=N)continue;s+=h[b*N+a];c++;}o[j*N+i]=s/c;}
-    h=o;}
   let mn=1e9,mx=-1e9;for(const v of h){mn=Math.min(mn,v);mx=Math.max(mx,v);}
   let rough=0;for(let j=0;j<N;j++)for(let i=1;i<N;i++)rough+=Math.abs(h[j*N+i]-h[j*N+i-1]);rough/=N*(N-1);
-  if(!isFinite(mn)||mx-mn>900||rough>6){console.warn('elevation rejected',mn,mx,rough);terrainRejected=true;return;}
+  if(!isFinite(mn)||mx-mn>900||rough>8){console.warn('elevation rejected',mn,mx,rough);terrainRejected=true;return;}
   for(let k=0;k<h.length;k++)h[k]=(h[k]-mn)*ELEV_BOOST;
   TG={ext:E.ext,N,h};
 }
